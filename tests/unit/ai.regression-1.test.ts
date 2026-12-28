@@ -11,7 +11,7 @@ vi.mock("@google/genai", async (importOriginal) => ({
   },
 }));
 
-const { readJdWithAi, generateJson } = await import("@/lib/providers/ai");
+const { readJdWithAi, generateJson, aiRetry } = await import("@/lib/providers/ai");
 
 const png = new Uint8Array([1, 2, 3]);
 const okSchema = z.object({ ok: z.boolean() });
@@ -38,6 +38,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", groqFetch);
   generateContent.mockReset();
   groqFetch.mockReset();
+  aiRetry.delaysMs = [0, 0];
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -108,10 +109,10 @@ describe("pausa (cooldown) de un modelo saturado", () => {
   });
 
   it("si todos están en pausa, igual los prueba antes de rendirse", async () => {
-    generateContent.mockRejectedValueOnce(apiError(429)).mockRejectedValueOnce(apiError(429));
+    generateContent.mockRejectedValue(apiError(429));
     await expect(readJdWithAi(png, "image/png")).rejects.toMatchObject({ code: "AI_BUSY" });
 
-    generateContent.mockResolvedValueOnce({ text: "texto" });
+    generateContent.mockReset().mockResolvedValueOnce({ text: "texto" });
     await expect(readJdWithAi(png, "image/png")).resolves.toBe("texto");
   });
 });
@@ -177,5 +178,67 @@ describe("generateJson", () => {
     });
     const results = await Promise.all(Array.from({ length: 50 }, () => generateJson("prompt", okSchema)));
     expect(results.every((r) => r.ok)).toBe(true);
+  });
+});
+
+// Regression: un hunting con imagen quedaba en AI_BUSY a los 18 s (de 120 s de tope) porque los dos
+// modelos de Gemini daban 503 en el mismo pico de demanda y el router se rendía sin reintentar.
+// Found by /investigate on 2026-12-28
+describe("reintento cuando todos están saturados", () => {
+  it("si todos dan 503, espera y vuelve a probar: el pico pasa y el hunting sigue", async () => {
+    generateContent
+      .mockRejectedValueOnce(apiError(503))
+      .mockRejectedValueOnce(apiError(503))
+      .mockResolvedValueOnce({ text: '{"ok":true}' });
+
+    await expect(generateJson("prompt", okSchema)).resolves.toEqual({ ok: true });
+    expect(modelsCalled()).toEqual(["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-flash-lite-latest"]);
+  });
+
+  it("la lectura de la imagen también reintenta tras un 503 de todos los modelos", async () => {
+    generateContent
+      .mockRejectedValueOnce(apiError(503))
+      .mockRejectedValueOnce(apiError(503))
+      .mockResolvedValueOnce({ text: "Descripción del puesto" });
+
+    await expect(readJdWithAi(png, "image/png")).resolves.toBe("Descripción del puesto");
+  });
+
+  it("como mucho hace 3 vueltas y después devuelve AI_BUSY", async () => {
+    generateContent.mockRejectedValue(apiError(503));
+    await expect(generateJson("prompt", okSchema)).rejects.toMatchObject({ code: "AI_BUSY" });
+    expect(generateContent).toHaveBeenCalledTimes(6);
+  });
+
+  it("en la vuelta siguiente solo reintenta a los saturados, no a los que dieron JSON inválido", async () => {
+    generateContent
+      .mockRejectedValueOnce(apiError(503))
+      .mockResolvedValueOnce({ text: "{}" })
+      .mockResolvedValueOnce({ text: "{}" })
+      .mockResolvedValueOnce({ text: '{"ok":true}' });
+
+    await expect(generateJson("prompt", okSchema)).resolves.toEqual({ ok: true });
+    expect(modelsCalled()).toEqual([
+      "gemini-flash-lite-latest",
+      "gemini-flash-latest",
+      "gemini-flash-latest",
+      "gemini-flash-lite-latest",
+    ]);
+  });
+
+  it("no reintenta si ningún proveedor estaba saturado", async () => {
+    generateContent.mockResolvedValue({ text: "{}" });
+    await expect(generateJson("prompt", okSchema)).rejects.toMatchObject({ code: "AI_BUSY" });
+    expect(generateContent).toHaveBeenCalledTimes(4);
+  });
+
+  it("no espera más allá del tope total", async () => {
+    aiRetry.delaysMs = [60_000];
+    generateContent.mockRejectedValue(apiError(503));
+    const started = performance.now();
+    await expect(
+      generateJson("prompt", okSchema, { budget: { perAttemptMs: 1_000, totalMs: 300 } }),
+    ).rejects.toMatchObject({ code: "AI_BUSY" });
+    expect(performance.now() - started).toBeLessThan(5_000);
   });
 });
