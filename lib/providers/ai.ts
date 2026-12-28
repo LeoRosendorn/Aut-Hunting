@@ -8,7 +8,8 @@ import { GROQ_MODEL, GroqApiError, groqJson, isGroqConfigured } from "./groq";
 /**
  * Router de IA sobre las capas gratuitas: prueba los proveedores en orden y salta al siguiente si
  * uno falla. El que está saturado (429, 5xx o timeout) queda en pausa unos minutos, así los pedidos
- * siguientes no vuelven a esperarlo. Cada intento tiene su timeout y todos juntos un tope total
+ * siguientes no vuelven a esperarlo. Si fallan todos por saturación, se espera unos segundos y se
+ * reintenta a los saturados (los picos de 503 de Gemini duran poco). Cada intento tiene su timeout y todos juntos un tope total
  * (las funciones de Vercel tienen un maxDuration).
  */
 
@@ -71,19 +72,48 @@ async function runChain<T, P extends Provider<unknown>>(
 
   const deadline = AbortSignal.timeout(budget.totalMs);
   let lastError: unknown;
-  for (const provider of ordered) {
-    try {
-      const signal = AbortSignal.any([AbortSignal.timeout(budget.perAttemptMs), deadline]);
-      return { value: await attempt(provider, signal), provider: provider.id };
-    } catch (err) {
-      if (isFatal(err)) throw err;
-      lastError = err;
-      console.error("IA", provider.id, statusOf(err) ?? (err instanceof Error ? err.name : err));
-      if (deadline.aborted) break;
-      if (isOverloaded(err)) cooldownUntil.set(provider.id, Date.now() + (statusOf(err) === 429 ? 120_000 : 60_000));
+  let round = ordered;
+  for (let i = 0; ; i++) {
+    const overloaded: P[] = [];
+    for (const provider of round) {
+      try {
+        const signal = AbortSignal.any([AbortSignal.timeout(budget.perAttemptMs), deadline]);
+        return { value: await attempt(provider, signal), provider: provider.id };
+      } catch (err) {
+        if (isFatal(err)) throw err;
+        lastError = err;
+        console.error("IA", provider.id, statusOf(err) ?? (err instanceof Error ? err.name : err));
+        if (deadline.aborted) throw lastError;
+        if (isOverloaded(err)) {
+          overloaded.push(provider);
+          cooldownUntil.set(provider.id, Date.now() + (statusOf(err) === 429 ? 120_000 : 60_000));
+        }
+      }
     }
+    // Los picos de demanda (503) duran segundos: si queda tiempo, se espera y se reintenta a los saturados.
+    const delay = aiRetry.delaysMs[i];
+    if (overloaded.length === 0 || delay === undefined || !(await sleep(delay, deadline))) throw lastError;
+    round = overloaded;
   }
-  throw lastError;
+}
+
+/** Esperas entre vueltas cuando todos los proveedores están saturados (los tests las ponen en 0). */
+export const aiRetry = { delaysMs: [3_000, 8_000] };
+
+/** Espera `ms`; devuelve false si el tope total se cumple antes. */
+function sleep(ms: number, deadline: AbortSignal) {
+  return new Promise<boolean>((resolve) => {
+    if (deadline.aborted) return resolve(false);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      deadline.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    deadline.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
